@@ -61,35 +61,38 @@ def solve_case(U, masks):
             masks = [m for i, m in enumerate(masks) if i not in ess]
             continue
         # dominated elements: a is redundant if some b != a has
-        # sets(b) subset of sets(a) (covering b then covers a).
-        # Candidates a for a given b lie in the intersection of b's sets.
-        elem_mask = [0] * U  # bitmask over set indices
-        for e in range(U):
-            v = 0
-            for si in elem_sets[e]:
-                v |= 1 << si
-            elem_mask[e] = v
-        drop_elem = 0
-        mm = alive
-        while mm:
-            b = mm & -mm
-            e = b.bit_length() - 1
-            mm ^= b
-            inter = full
-            for si in elem_sets[e]:
-                inter &= masks[si]
-            inter &= alive & ~b
-            while inter:
-                bb = inter & -inter
-                a = bb.bit_length() - 1
-                inter ^= bb
-                if elem_mask[e] | elem_mask[a] == elem_mask[a] and (
-                    elem_mask[e] != elem_mask[a] or e < a
-                ):
-                    drop_elem |= bb
-        if drop_elem:
-            alive &= ~drop_elem
-            continue
+        # (skipped on dense instances, where it essentially never fires)
+        avg_deg = sum(len(elem_sets[e]) for e in range(U)) / max(1, alive.bit_count())
+        if avg_deg <= 6.0:
+            # sets(b) subset of sets(a) (covering b then covers a).
+            # Candidates a for a given b lie in the intersection of b's sets.
+            elem_mask = [0] * U  # bitmask over set indices
+            for e in range(U):
+                v = 0
+                for si in elem_sets[e]:
+                    v |= 1 << si
+                elem_mask[e] = v
+            drop_elem = 0
+            mm = alive
+            while mm:
+                b = mm & -mm
+                e = b.bit_length() - 1
+                mm ^= b
+                inter = full
+                for si in elem_sets[e]:
+                    inter &= masks[si]
+                inter &= alive & ~b
+                while inter:
+                    bb = inter & -inter
+                    a = bb.bit_length() - 1
+                    inter ^= bb
+                    if elem_mask[e] | elem_mask[a] == elem_mask[a] and (
+                        elem_mask[e] != elem_mask[a] or e < a
+                    ):
+                        drop_elem |= bb
+            if drop_elem:
+                alive &= ~drop_elem
+                continue
         # dominated sets: drop a set that is a subset of another.
         # Candidate dominators must contain the set's rarest element.
         drop_set = set()
@@ -164,23 +167,24 @@ def solve_case(U, masks):
 
     # ---- greedy upper bound ---------------------------------------------
     def greedy(uncovered, first=-1):
-        cnt = 0
+        gains = [(s & uncovered).bit_count() for s in sets]
         chosen = []
-        if first >= 0:
-            chosen.append(first)
-            uncovered &= ~sets[first]
-            cnt = 1
+        pending = first
         while uncovered:
-            best = -1
-            best_gain = 0
-            for si, s in enumerate(sets):
-                g = (s & uncovered).bit_count()
-                if g > best_gain:
-                    best_gain = g
-                    best = si
+            if pending >= 0:
+                best = pending
+                pending = -1
+            else:
+                best = gains.index(max(gains))
             chosen.append(best)
-            uncovered &= ~sets[best]
-            cnt += 1
+            newly = sets[best] & uncovered
+            uncovered ^= newly
+            while newly:
+                b = newly & -newly
+                for si in elem_sets[b.bit_length() - 1]:
+                    gains[si] -= 1
+                newly ^= b
+            gains[best] = 0
         # drop redundant sets
         counts = [0] * n
         for si in chosen:
@@ -189,7 +193,7 @@ def solve_case(U, masks):
                 b = mm & -mm
                 counts[b.bit_length() - 1] += 1
                 mm ^= b
-        kept = []
+        kept = 0
         for si in chosen:
             mm = sets[si]
             redundant = True
@@ -206,8 +210,8 @@ def solve_case(U, masks):
                     counts[b.bit_length() - 1] -= 1
                     mm ^= b
             else:
-                kept.append(si)
-        return len(kept)
+                kept += 1
+        return kept
 
     ub = greedy(full)
 
@@ -251,12 +255,21 @@ def solve_case(U, masks):
     if r > lb:
         lb = r
 
+    # packing lower bound at the root
+    m = full
+    c = 0
+    while m:
+        c += 1
+        e = (m & -m).bit_length() - 1
+        m &= ~cover_union[e]
+    if c > lb:
+        lb = c
     if lb >= ub:
         return forced + ub
 
     # a few greedy variants only if they might close the gap to lb
     if ub - lb <= 2:
-        by_size = sorted(range(len(sets)), key=lambda si: -sizes[0] if False else -sets[si].bit_count())
+        by_size = sorted(range(len(sets)), key=lambda si: -sets[si].bit_count())
         for si in by_size[:10]:
             g = greedy(full, si)
             if g < ub:
@@ -265,62 +278,76 @@ def solve_case(U, masks):
                     return forced + ub
 
     # ---- iterative-deepening decision search ----------------------------
+    # chunk tables: wsum of any mask via 8-bit lookups
+    wp = w + [0.0] * (40 - n)
+    wtables = []
+    for base in range(0, 40, 8):
+        tab = [0.0]
+        for e in range(base, base + 8):
+            we = wp[e]
+            tab = tab + [t + we for t in tab]
+        wtables.append(tab)
+    branch_masks = [[sets[si] for si in elem_sets[e]] for e in range(n)]
+    branch_by_bit = {1 << e: branch_masks[e] for e in range(n)}
+    cover_by_bit = {1 << e: cover_union[e] for e in range(n)}
+    caps = [prefix[r if r < len(prefix) else -1] for r in range(ub + 1)]
     fail = {}
     sys.setrecursionlimit(10000)
+    prefix_len = len(prefix)
 
-    def dfs(uncovered, r, wsum):
-        if not uncovered:
-            return True
-        if r == 0:
-            return False
-        if wsum > r + 1e-6:
-            return False
-        if uncovered.bit_count() > prefix[r if r < len(prefix) else -1]:
-            return False
-        # packing bound: greedily pick elements no two of which share a set
-        m = uncovered
-        c = 0
-        while m:
-            c += 1
-            if c > r:
-                return False
-            e = (m & -m).bit_length() - 1
-            m &= ~cover_union[e]
-        prev = fail.get(uncovered, -1)
-        if prev >= r:
-            return False
-        e = (uncovered & -uncovered).bit_length() - 1
-        branches = []
-        for si in elem_sets[e]:
-            s = sets[si]
-            new = s & uncovered
-            branches.append((new.bit_count(), s, new))
-        # drop branches dominated by another branch's new coverage
-        branches.sort(key=lambda t: -t[0])
-        kept = []
-        for gain, s, new in branches:
+    def dfs(uncovered, r, pop, fail=fail, fail_get=fail.get,
+            branch_by_bit=branch_by_bit, cover_by_bit=cover_by_bit,
+            t0=wtables[0], t1=wtables[1], t2=wtables[2], t3=wtables[3],
+            t4=wtables[4], caps=caps):
+        # caller guarantees uncovered != 0, r >= 1, pop <= prefix[r],
+        # dual + packing bounds pass, and no memo hit
+        branches = [(-(new := s & uncovered).bit_count(), new)
+                    for s in branch_by_bit[uncovered & -uncovered]]
+        branches.sort()
+        kept_new = []
+        r1 = r - 1
+        cap = caps[r1]
+        for neg_gain, new in branches:
             dominated = False
-            for _, _, knew in kept:
+            for knew in kept_new:
                 if new | knew == knew:
                     dominated = True
                     break
-            if not dominated:
-                kept.append((gain, s, new))
-        for gain, s, new in kept:
-            wnew = 0.0
-            mm = new
-            while mm:
-                b = mm & -mm
-                wnew += w[b.bit_length() - 1]
-                mm ^= b
-            if dfs(uncovered & ~s, r - 1, wsum - wnew):
+            if dominated:
+                continue
+            kept_new.append(new)
+            child = uncovered ^ new
+            if not child:
                 return True
-        if r > prev:
+            if not r1:
+                continue
+            child_pop = pop + neg_gain
+            if child_pop > cap:
+                continue
+            if fail_get(child, -1) >= r1:
+                continue
+            wsum = (t0[child & 255] + t1[(child >> 8) & 255]
+                    + t2[(child >> 16) & 255] + t3[(child >> 24) & 255]
+                    + t4[child >> 32])
+            if wsum > r1 + 1e-6:
+                continue
+            m = child
+            c = 0
+            while m:
+                c += 1
+                if c > r1:
+                    break
+                m &= ~cover_by_bit[m & -m]
+            if c > r1:
+                continue
+            if dfs(child, r1, child_pop):
+                return True
+        if r > fail.get(uncovered, -1):
             fail[uncovered] = r
         return False
 
     for k in range(lb, ub):
-        if dfs(full, k, best_total):
+        if n <= prefix[k if k < prefix_len else -1] and dfs(full, k, n):
             return forced + k
     return forced + ub
 
